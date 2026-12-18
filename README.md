@@ -4,6 +4,31 @@ A local Windows workbench for training **ACE Music v1 Flash** LoRAs. Prepare you
 
 ![Training controls and job preview](docs/training.png)
 
+---
+
+## 🎵 Latest Update — SheetSage2 Cover Mode & Custom Theme
+
+This fork adds a **Cover Mode powered by SheetSage2** and a refreshed UI theme on top of the original Flash LoRA Studio.
+
+### 🎼 SheetSage2 Cover Mode
+- Added a **Cover Mode** workflow using **SheetSage2** for cover creation and sheet/score-assisted generation.
+- Added UI support and helper scripts:
+  - `add_cover_ui.py`
+  - `add_cover_upload.py`
+  - `Optional_Scores.bat`
+- Cover assets and optional score extraction work alongside the existing dataset, generation, and library workflows.
+
+### 🎨 Custom Theme
+- Replaced the default amber/orange accents with:
+  - **Cyan** active tabs, links, progress bars, buttons, and loss charts
+  - **White** primary text for better readability
+  - **Green** icons, status dots, and ready indicators
+- Fixed UTF-8 encoding so symbols like `·` and `—` display correctly.
+
+> Note: Custom trained LoRAs, model weights, and local outputs stay **local only** — they are excluded from Git via `.gitignore`.
+
+---
+
 ## What can I train?
 
 | Target | What it changes |
@@ -19,7 +44,7 @@ Pick HoppouAI LM, HoppouAI v1, Wannabe V3, or compare several. Set rank, learnin
 Test machine — Windows 11, RTX 2080 Ti (11 GB), 32 GB RAM. Allow **50 GB free** to start, plus room for your music, checkpoints and optional downloads. Each merged DiT can take another 6 GB. The installer uses CUDA 12.6 wheels. Other GPU architectures are unverified.
 
 1. Install a recent NVIDIA driver, [Git for Windows](https://git-scm.com/download/win) and [uv](https://docs.astral.sh/uv/getting-started/installation/). Open a fresh terminal.
-2. Run `git clone https://github.com/ThuGie/Flash-LoRA-Studio.git` in a short, writable folder.
+2. Run `git clone https://github.com/ThuGie/Flash-LoRA-Studio.git` in a short, writable folder. *(Or clone this fork: `https://github.com/kenna36/Flash-LoRA-Studio.git`)*
 3. Double-click **Setup.bat**. It installs isolated Python environments, downloads the engine, weights and tokenizers, and checks CUDA. Wait for **Ready**. If interrupted, rerun setup.
 4. Double-click **Flash_Studio.bat** and open [localhost](http://127.0.0.1:7867/). Keep the console open. Use the app locally only.
 
@@ -44,7 +69,9 @@ For long recordings, review line timings in **Analyzer** and approve accurate li
 
 ## Generate and share settings
 
-Choose a **Genre preset** such as Rap or Reggae to set an editable BPM and key. **Custom** lets you set your own.\n\nUse **Auto duration** to estimate song length from lyrics and pace. Timing varies by performance. For long prompts, **Split into separate songs** queues independent parts, each with its own performance.
+Choose a **Genre preset** such as Rap or Reggae to set an editable BPM and key. **Custom** lets you set your own.
+
+Use **Auto duration** to estimate song length from lyrics and pace. Timing varies by performance. For long prompts, **Split into separate songs** queues independent parts, each with its own performance.
 
 **Export settings** and **Import settings** work on Generate and Training. The JSON files reference local models by name. Weights, audio and training datasets stay local. Song text, sample text and trigger phrases are optional. Review the file for identifying model names before sharing.
 
@@ -76,7 +103,7 @@ Both downloads are for research and learning under the [ACE Music](https://acemu
 
 - **Stem separation** downloads BS-RoFormer and HDemucs (about 1 GB).
 - **Vocal analysis** adds lyric alignment and voice grouping (about 1.3 GB plus stems).
-- **Score extraction** adds SheetSage2-Refined (about 3 GB). Its weights are for **non-commercial use only**.
+- **Score extraction** adds SheetSage2-Refined (about 3 GB). Its weights are for **non-commercial use only**. This fork also adds **Cover Mode** support built around the SheetSage2 workflow.
 - **Automatic captions** downloads the ACE-Step captioner separately (about 7.5 GB).
 
 ![Optional downloads in Settings](docs/components.png)
@@ -88,3 +115,5 @@ Local datasets live in `studio/library`, runs in `projects`, and diagnostics in 
 Uses a modified backend from [Lucere AFV1 Trainer](https://github.com/Estylon/Lucere-AFV1-Trainer) at `5c7dc1c9bd11bce4d24e563d6e7f182fdd4453db`. See its [Apache license](trainer-v4/LICENSE) and [original notices](trainer-v4/NOTICE). The upstream React frontend is not bundled. UI assets include [Inter](licenses/Inter.txt) and [Lucide](licenses/Lucide.txt).
 
 Review the [ACE Music v1 Flash model terms](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash) before downloading, training or distributing derivatives. Models and optional components have separate terms. No weights or recordings are bundled.
+
+Fork maintained by [kenna36](https://github.com/kenna36).
