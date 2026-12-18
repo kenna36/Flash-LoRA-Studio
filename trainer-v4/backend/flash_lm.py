@@ -18,8 +18,7 @@ import torch
 import torch.nn as nn
 import yaml
 
-SYSTEM_PROMPT = '# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n'
-REFERENCE = '\n\n# Reference\nnone\nuse_abc: '      # true when a score comes between the plan and the music
+from .text_format import SYSTEM_PROMPT, REFERENCE, _instrumental, user_prompt, chat_prompt, plan_text
 MUSIC_VOCAB = 32768
 CONTEXT = 24576
 REQUIRED = ('lm/model.safetensors', 'lm/config.json', 'lm/tokenizer.json', 'lm/loop/weights.safetensors')
@@ -38,48 +37,6 @@ def check_model_dir(folder):
 
 
 # ---------------------------------------------------------------- prompt
-def _instrumental(lyrics):
-    for line in str(lyrics or '').splitlines():
-        s = line.strip()
-        if not s or re.fullmatch(r'\[\s*\*\s*\]', s) or re.fullmatch(r'(?:\[\d{1,2}:\d{2}\]\s*)*(?:\[[^]]+\]\s*)+', s):
-            continue
-        return False
-    return True
-
-
-def user_prompt(caption, lyrics):
-    """The user message as the engine writes it. An empty caption leaves the caption block out (unconditioned on style)."""
-    lyrics = '\n'.join(line.strip() for line in str(lyrics or '').replace('\r\n', '\n').replace('\r', '\n').splitlines())
-    if _instrumental(lyrics):
-        lyrics = '[Instrumental]'
-    head = f'# Caption\n{caption.strip()}\n\n' if caption and caption.strip() else ''
-    return (head + f'# Lyric\n{lyrics}\n')[:4096]
-
-
-def chat_prompt(caption, lyrics, score=False):
-    return (f'<|im_start|>system\n{SYSTEM_PROMPT.rstrip()}<|im_end|>\n'
-            f'<|im_start|>user\n{user_prompt(caption, lyrics)}{REFERENCE}{str(bool(score)).lower()}<|im_end|>\n'
-            '<|im_start|>assistant\n')
-
-
-def plan_text(song, frames, with_caption=True):
-    """The plan the model writes before the music: tempo, description, length, key, language, meter."""
-    d = {}
-    if song.get('bpm'):
-        d['bpm'] = int(round(float(song['bpm'])))
-    if with_caption and song.get('caption'):
-        d['caption'] = song['caption'].strip()
-    d['duration'] = int(round(frames / 25))
-    if song.get('keyscale'):
-        d['keyscale'] = str(song['keyscale'])
-    if song.get('language'):
-        d['language'] = str(song['language'])
-    t = str(song.get('timesignature') or '').strip()
-    if t:
-        d['timesignature'] = int(t) if t.isdigit() else t
-    return '<think>\n' + yaml.dump(d, sort_keys=True, allow_unicode=True) + '</think>'
-
-
 def score_block(score):
     """The score as it stands between the plan and the music (acemusic/lm/stages.py): (its opening, what the model writes)."""
     return '\n<abc>\n', score + '\n</abc>'

@@ -23,20 +23,20 @@ def load_encoder(device='cuda'):
     return module.AceSpecEncoderV2.from_pretrained(str(ENCODER['folder'] / ENCODER['weights']), device=device)
 
 
-def _cache_file(path):
+def _cache_file(path,revision=None):
     p = Path(path); st = p.stat()
-    key = f"{p.resolve()}|{st.st_size}|{int(st.st_mtime)}|{ENCODER['revision']}"
+    key = f"{p.resolve()}|{st.st_size}|{int(st.st_mtime)}|{revision or ENCODER['revision']}"
     return LATENT_CACHE / (hashlib.sha1(key.encode('utf-8')).hexdigest() + '.npy')
 
 
-def cached(path):
-    f = _cache_file(path)
+def cached(path,revision=None):
+    f = _cache_file(path,revision)
     return f if f.is_file() else None
 
 
-def song_latent(encoder, path):
+def song_latent(encoder, path,revision=None):
     """The latent of a whole song, [frames, 128], float16 on disk. Cached per file."""
-    f = _cache_file(path)
+    f = _cache_file(path,revision)
     if f.is_file():
         return np.load(f)
     wave = load_audio(path)
@@ -49,6 +49,25 @@ def song_latent(encoder, path):
     np.save(part, z.astype(np.float16))
     os.replace(part, f)
     return z.astype(np.float16)
+
+
+def ms2_latent(encoder,path,revision):
+    import torch
+    p=Path(path)
+    st=p.stat()
+    key=f'{p.resolve()}|{st.st_size}|{st.st_mtime_ns}|{revision}|{torch.cuda.get_device_capability()[0]>=8}'
+    f=LATENT_CACHE/'ms2'/(hashlib.sha256(key.encode()).hexdigest()+'.npy')
+    if f.is_file():return np.load(f,allow_pickle=False)
+    wave=load_audio(p)
+    wave=wave[:2] if wave.shape[0]>=2 else wave.repeat(2,1)
+    z=encoder.encode(wave.to('cuda')).cpu().numpy().astype(np.float16)
+    if z.shape!=((wave.shape[1]+1919)//1920,128) or not np.isfinite(z).all():
+        raise ValueError('MS2 returned invalid latents')
+    f.parent.mkdir(parents=True,exist_ok=True)
+    tmp=f.with_suffix(f'.{os.getpid()}.part.npy')
+    np.save(tmp,z)
+    os.replace(tmp,f)
+    return z
 
 
 def aligned(z, codes, head):

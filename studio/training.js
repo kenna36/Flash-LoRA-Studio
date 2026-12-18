@@ -5,7 +5,7 @@ const trainProfiles={
  capacity:{epochs:40,rank:64,alpha:64,lr:.00005,dropout:.05,accum:2,limit:6144,patience:4,save_every:8,shorten:.25}
 }
 const trainTargets=[['lm','mic-2','LM only','Voice, melody and style'],['dit','audio-lines','DiT only','Tone and texture'],['both','layers','Both','Two separate LoRAs']]
-const drop=(l,k,choices,v)=>`<label>${l}<select name="${k}">${choices.map(([id,n])=>`<option value="${esc(id)}" ${id===v?'selected':''}>${esc(n)}</option>`).join('')}</select></label>`
+const drop=(l,k,choices,v)=>`<label>${helpLabel(l,k)}<select name="${k}">${choices.map(([id,n])=>`<option value="${esc(id)}" ${id===v?'selected':''}>${esc(n)}</option>`).join('')}</select></label>`
 const fold=(t,body,open=false)=>`<details class="fold" ${open?'open':''}><summary>${t}</summary><div class="fields">${body}</div></details>`
 const memoryFields=prefix=>drop('Gradient checkpointing',prefix+'checkpointing',[['auto','Adaptive'],['full','Full · minimum memory']],'auto')+num('Adaptive margin (GiB)',prefix+'margin',2.5,1,8,.25)
 async function training(){
@@ -14,7 +14,7 @@ async function training(){
  const rec=options.benchmark
  const tok=options.tokenizers.filter(x=>x.ready)
  const starting=tok[0]?.id
- view.innerHTML=title('New training run','ACE Music V1 Flash · LoRA training',btn('saveplan','Save preset','save')+btn('loadplan','Load preset','folder-open'))+`
+ view.innerHTML=title('New training run','ACE Music V1 Flash · LoRA training',`<label class="row"><input type="checkbox" id="trainText">Include sample text and trigger</label>`+btn('saveplan','Export settings','download')+btn('loadplan','Import settings','upload'))+`
  <form id="train" class="grid" novalidate>
  <div class="stack">
  <section class="panel stack">
@@ -22,27 +22,30 @@ async function training(){
  ${trainTargets.map(([id,i,t,desc])=>`<label><input type="radio" name="target" value="${id}" ${id==='lm'?'checked':''}>${icon(i)}<strong>${t}</strong><span>${desc}</span></label>`).join('')}</fieldset>
  <div class="fields">${select('Dataset','dataset',state.datasets,dataset)}${input('Run name','name','','required maxlength="43" pattern="[A-Za-z0-9][A-Za-z0-9 _\\-]*" placeholder="e.g. Winter sessions"')}
  <div id="split" class="wide muted" aria-live="polite"></div>
- <label class="wide">Audio tokenizer<select name="tokenizer">${options.tokenizers.map(x=>`<option value="${x.id}" ${!x.ready?'disabled':''} ${starting===x.id?'selected':''}>${esc(x.label)}${!x.ready?' · unavailable':''}</option>`).join('')}<option value="all" ${tok.length===3?'':'disabled'}>Compare all three</option><option value="subset">Choose multiple…</option></select></label>
+ <label class="wide">${helpLabel('Audio tokenizer','tokenizer')}<select name="tokenizer">${options.tokenizers.map(x=>`<option value="${x.id}" ${!x.ready?'disabled':''} ${starting===x.id?'selected':''}>${esc(x.label)}${!x.ready?' · unavailable':''}</option>`).join('')}<option value="all" ${tok.length===3?'':'disabled'}>Compare all three</option><option value="subset">Choose multiple…</option></select></label>
  <div id="tokList" class="wide row" hidden>${tok.map(x=>`<label class="row"><input type="checkbox" class="pickTok" value="${x.id}" checked>${esc(x.label)}</label>`).join('')}</div>
  <p class="wide" id="tokHint"></p>
+ <div class="wide stack">${check('Omit oversized lyrics if alignment is unavailable','omit_oversize',false)}<p>Studio uses approved line timings to cut long songs into matching audio and lyric clips. The original tracks stay intact.</p></div>
  <div id="triggerWrap">${input('Trigger phrase','trigger',dataset,'required maxlength=96')}</div>${num('Training seed','seed',42,0,2147483647)}</div></section>
  <section class="panel stack" id="lmBlock"><div class="between"><h2>Language model</h2><span class="muted">LM LoRA</span></div>
  ${drop('Starting settings','profile',[['compact','Compact · rank 16'],['balanced','Balanced · rank 32'],['capacity','High capacity · rank 64'],['custom','Custom']],'balanced')}
  <div class="fields">${num('Rank','rank',32,1,128)}${num('Alpha','alpha',32,1,256)}${num('Maximum epochs','epochs',30,1,500)}${num('Peak learning rate','lr',.00005,.0000001,.01,'any')}${memoryFields('')}</div>
  ${fold('Optimization and validation',num('Dropout','dropout',.05,0,.99,.01)+num('Gradient accumulation','accum',2,1,64)+num('Maximum tokens','limit',6144,1024,6144)+num('Patience in epochs','patience',4,1,500)+select('Schedule','schedule',['cosine','linear','constant'])+num('Warmup fraction','warmup',.05,0,.5,.01)+num('Weight decay','decay',.01,0,1,.001)+num('Gradient clip','clip',1,.01,10,.01)+num('Save every N epochs','save_every',4,1,500)+check('Refit all songs at the best epoch count','refit',true))}
- ${fold('Lyrics, captions and scores',drop('Lyric conditioning','lyrics_mode',[['full','Full lyrics'],['optional','Occasionally omit lyrics'],['omit','Omit lyrics']])+num('Short caption probability','shorten',.25,0,1,.05)+num('Score share (%)','score_share',0,0,100)+'<p class="wide">'+(options.scores?'SheetSage runs locally on the CPU. Zero skips scores. Long or conflicting scores are skipped.':'Run the optional score installer to enable musical scores.')+' Long songs may use excerpts without the lyric sheet.</p>')}
+ ${fold('Lyrics, captions and scores',drop('Lyric conditioning','lyrics_mode',[['full','Full lyrics'],['optional','Occasionally omit lyrics'],['omit','Omit lyrics']])+num('Short caption probability','shorten',.25,0,1,.05)+num('Score share (%)','score_share',0,0,100)+'<p class="wide">'+(options.scores?'SheetSage runs locally on the CPU. Zero skips scores. Long or conflicting scores are skipped.':'Install score extraction in Settings to enable musical scores.')+' Long songs may use excerpts without the lyric sheet.</p>')}
  </section>
  <section class="panel stack" id="ditBlock"><div class="between"><h2>Audio rendering</h2><span class="muted">DiT LoRA</span></div>
+ ${drop('Latent encoder','dit_encoder',[['acespec','AceSpec V2 · Default'],...(state.components?.ms2?[['ms2','MS2 · Bass correction']]:[]),...(state.components?.luni?[['luni','Luni SpecEncoder 4096']]:[])],'acespec')}
+ <p>${(state.components?.ms2||state.components?.luni)?'Applies to DiT targets only. Each encoder uses its own cache.':'Install MS2 or Luni in Settings to compare latent encoders.'}</p>
  <p>Experimental. This adjusts how Flash renders the music tokens. It does not learn a singer on its own.</p>
  <div class="fields">${num('Rank','dit_rank',16,1,64)}${num('Alpha','dit_alpha',16,1,256)}${num('Maximum epochs','dit_epochs',4,1,40)}${num('Learning rate','dit_lr',.0001,.0000001,.01,'any') }${num('Excerpt seconds','dit_window',12.8,4,40,.1)}${num('Patience · 0 disables','dit_patience',2,0,40)}${memoryFields('dit_') }${input('Fallback vocal language','dit_language','en','required pattern="[a-z]{2,3}" maxlength=3')}${num('Merge strength','dit_scale',1,.01,2,.01)}</div>
  ${check('Build a merged DiT for Generate','dit_merge',true)}<p>The original model stays intact. A merged copy needs about 6 GiB per tokenizer. DiT pause requires a live worker.</p></section>
  <section class="panel stack" id="samplesBlock"><h2>Listening samples</h2>
  ${check('Generate audio during LM training','samples',false)}
- <div class="fields" id="sampleFields">${check('Base model before training','sample_base',false)}${check('Finished adapter','sample_end',true)}${num('Every N epochs · 0 disables','sample_every',4,0,500)}${num('Duration in seconds','sample_duration',20,10,600)}${num('Sample seed','sample_seed',42,0,2147483647)}${num('LM strength','sample_scale',1,.01,2,.01)}${check('Instrumental','sample_instrumental',false)}${check('Use the paired DiT for LM samples','sample_use_dit',false)}${area('Description','sample_caption','',3)}${area('Lyrics','sample_lyrics','',5)}<p class="wide">Sampling pauses training and reloads the trainer. The base sample always uses the original DiT.</p></div></section>
+ <div class="fields" id="sampleFields">${check('Base model before training','sample_base',false)}${check('Finished adapter','sample_end',true)}${num('Every N epochs · 0 disables','sample_every',4,0,500)}${num('Duration in seconds','sample_duration',20,10,600)}${num('Sample seed','sample_seed',42,0,2147483647)}${num('LM strength','sample_scale',1,.01,2,.01)}${check('Instrumental','sample_instrumental',false)}${check('Use the paired DiT for LM samples','sample_use_dit',false)}${area('Description','sample_caption','',3)}${area('Lyrics','sample_lyrics','',5)}<p class="wide" id="sampleTextSize"></p><p class="wide">Sampling pauses training and reloads the trainer. The base sample always uses the original DiT.</p></div></section>
  </div>
  <div class="stack summaryRail"><section class="panel stack"><div class="between"><h2>Run plan</h2><span id="jobCount" class="key"></span></div>
  <div id="jobPlan" aria-live="polite"></div><div id="planFacts"></div>
- <div id="planIssues" role="status"></div><button class="primary" type="submit">${icon('list-plus')}Review &amp; queue</button>
+ <div id="textErrors" role="alert" hidden></div><div id="planIssues" role="status"></div><button class="primary" type="submit">${icon('list-plus')}Review &amp; queue</button>
  <p id="afterJob"></p></section>
  <section class="panel stack"><h2>GPU benchmark</h2><p id="advice"></p><button id="applyRec" type="button" hidden>Apply measured settings</button><button type="button" id="measure">${icon('gauge')}Benchmark settings</button></section>
  <p>Check model and tokenizer licenses before distribution or commercial use.</p></div>
@@ -76,11 +79,15 @@ function bindTraining(options){
    if(lm)list.push([stem,'LM',f.rank.value,f.epochs.value])
   }
   if(!keys.length)problems.push('Choose an installed tokenizer.')
-  if(!options.encoder&&(dit||keys.some(x=>x.id==='flash-audiotok-lm')))problems.push('Audio encoder missing. Run Setup.bat.')
+  if(!options.encoder&&((dit&&f.dit_encoder.value==='acespec')||keys.some(x=>x.id==='flash-audiotok-lm')))problems.push('Audio encoder missing. Run Setup.bat.')
   if(lm&&!options.lm||dit&&!options.dit)problems.push('Flash model missing. Run Setup.bat.')
   if(list.some(x=>state.jobs.some(j=>j.toLowerCase()===x[0].toLowerCase())))problems.push('That run name is taken.')
   const required=5+keys.length*((lm?4:0)+(dit?(f.dit_merge.checked?7:1):0))
   if(required>state.free)problems.push('Free more disk space or select fewer tokenizers.')
+  const cleaned=text=>text.trim().split(/\r?\n/).map(x=>x.trim().replace(/\s+/g,' ')).filter(Boolean).join('\n')
+  const size=chars(cleaned(f.sample_caption.value))+chars(f.sample_instrumental.checked?'[Instrumental]':cleaned(f.sample_lyrics.value))
+  $('#sampleTextSize').textContent='Listening preview · '+size+' / 3,999 characters'
+  $('#sampleTextSize').classList.toggle('key',size>3999)
   let train=tracks?.filter(x=>x.role==='train').length,held=tracks?.filter(x=>x.role==='held').length
   if(tracks){
    let bad=tracks.filter(x=>x.role!=='exclude'&&(!x.caption?.trim()||(!x.lyrics?.trim()&&(dit||f.lyrics_mode.value!=='omit'))))
@@ -90,7 +97,7 @@ function bindTraining(options){
   $('#split').textContent=tracks?`${train} training · ${held} validation · ${tracks.length-train-held} excluded`:'Checking tracks…'
   $('#jobCount').textContent=list.length+(list.length===1?' job':' jobs')
   $('#jobPlan').innerHTML=list.map(([name,t,r,e],i)=>`<div class="jobRow"><span>${i+1}</span><div><strong>${esc(name)}</strong><p>${t} · Rank ${esc(r)} · Up to ${esc(e)} epochs</p></div></div>`).join('')
-  $('#planFacts').innerHTML=line('Adapter format','LoRA')+line('Disk allowance',required+' GiB')+line('Free now',state.free+' GiB')+line('Audio samples',lm&&f.samples.checked?'Enabled':'Off')
+  $('#planFacts').innerHTML=line('Adapter format','LoRA')+(dit?line('Latent encoder',f.dit_encoder.value==='luni'?'Luni':f.dit_encoder.value==='ms2'?'MS2':'AceSpec V2'):'')+line('Disk allowance',required+' GiB')+line('Free now',state.free+' GiB')+line('Audio samples',lm&&f.samples.checked?'Enabled':'Off')
   $('#planIssues').innerHTML=problems.length?problems.map(esc).join('<br>'):held===0?'Without validation tracks, early stopping and refitting are off.':''
   form.querySelector('[type=submit]').disabled=!!problems.length||!tracks
   $('#afterJob').textContent=state.queue.hold?'Queue on hold. Resume from Monitor.':state.job.action?'Jobs wait for the GPU. '+(state.queue.pending.length+1)+' ahead.':'Jobs run one at a time on this PC.'
@@ -116,7 +123,7 @@ function bindTraining(options){
   return d
  }
  const set=(k,v)=>{const el=f.namedItem(k);if(!el||v==null)return;if(el.type==='checkbox')el.checked=v===true;else el.value=v}
- form.oninput=()=>{dirty=true;paint()}
+ form.oninput=()=>{dirty=true;$('#textErrors').hidden=true;paint()}
  form.onchange=e=>{
   const k=e.target.name
   if(k==='dataset'){f.trigger.value=f.dataset.value;loadTracks()}
@@ -129,8 +136,13 @@ function bindTraining(options){
   e.preventDefault();e.stopPropagation()
   for(let x of form.elements)if(x.willValidate&&!x.validity.valid){let b=x.closest('details');if(b)b.open=true;x.reportValidity();return}
   plan=data()
-  const result=await api('train/preview',plan)
-  $('#previewRuns').innerHTML=`<p>${esc(plan.dataset)} · ${result.free_required} GiB disk allowance</p>`+result.runs.map(r=>line(esc(r.name),r.target+' · Rank '+r.rank)).join('')+`<p>${plan.sample_every||plan.sample_end||plan.sample_base?'Audio sampling enabled.':'No audio will be generated.'} Jobs will use a snapshot of the current dataset.</p>`
+  const warning=$('#textErrors')
+  warning.hidden=true
+  let result
+  try{result=await api('train/preview',plan)}
+  catch(e){warning.textContent=e.message;warning.hidden=false;warning.scrollIntoView({block:'nearest'});return}
+  $('#previewRuns').innerHTML=`<p>${esc(plan.dataset)} · ${result.free_required} GiB disk allowance</p>`+result.runs.map(r=>line(esc(r.name),r.target+(r.target==='DiT'?(plan.dit_encoder==='luni'?' · Luni':plan.dit_encoder==='ms2'?' · MS2':' · AceSpec V2'):'')+' · '+r.tracks+' tracks · Rank '+r.rank)).join('')+`<p>${plan.sample_every||plan.sample_end||plan.sample_base?'Audio sampling enabled.':'No audio will be generated.'} Jobs will use a snapshot of the current dataset.</p>`
+  if(result.notes?.length)$('#previewRuns').insertAdjacentHTML('beforeend',`<h3>Training text</h3><ul>${result.notes.map(s=>`<li>${esc(s)}</li>`).join('')}</ul>`)
   modal.showModal()
  }
  $('#backPlan').onclick=()=>modal.close()
@@ -161,24 +173,34 @@ function bindTraining(options){
  }
  $('[data-action=saveplan]').onclick=()=>{
   const d=data()
-  for(let k of ['name','dataset','sample_caption','sample_lyrics','trigger'])delete d[k]
-  const link=document.createElement('a');link.download='flash-training.json';link.href=URL.createObjectURL(new Blob([JSON.stringify({version:1,settings:d},null,2)],{type:'application/json'}));link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000)
-  toast('Saved settings without dataset names, prompts or lyrics.')
+  delete d.name;delete d.dataset
+  d.samples=f.samples.checked&&!f.samples.disabled
+  d.sample_instrumental=f.sample_instrumental.checked&&d.samples
+  const include=$('#trainText').checked
+  if(!include)for(const k of ['sample_caption','sample_lyrics','trigger'])delete d[k]
+  exportSettings('training',d)
+  toast(include?'Exported with sample text and trigger.':'Exported without dataset, prompt or lyrics.')
  }
  $('[data-action=loadplan]').onclick=()=>$('#loadConfig').click()
  $('#loadConfig').onchange=async e=>{
   const file=e.target.files[0];if(!file)return
   try{
    if(file.size>50000)throw Error()
-   const {version,settings:d}=JSON.parse(await file.text())
+   const {version,kind,settings:d}=JSON.parse(await file.text())
+   if(kind&&kind!=='training')throw Error()
+   if(d.dit_encoder==='luni'&&!state.components?.luni)throw Error()
+   if(d.dit_encoder==='ms2'&&!state.components?.ms2)throw Error()
    if(version!==1||!['lm','dit','both'].includes(d.target)||!Array.isArray(d.tokenizers)||!d.tokenizers.length||!d.tokenizers.every(id=>options.tokenizers.some(x=>x.ready&&x.id===id)))throw Error()
+   if(dirty&&!confirm('Replace the current training settings?'))return
    const fields=new Set([...form.elements].map(x=>x.name))
    for(let [k,v] of Object.entries(d))if(fields.has(k)&&!['name','dataset','trigger','sample_caption','sample_lyrics','profile','tokenizer'].includes(k)&&['number','string','boolean'].includes(typeof v))set(k,v)
    f.profile.value='custom';f.tokenizer.value=d.tokenizers.length===1?d.tokenizers[0]:'subset'
    for(let x of form.querySelectorAll('.pickTok'))x.checked=d.tokenizers.includes(x.value)
-   f.samples.checked=!!(d.sample_every||d.sample_base||d.sample_end)
-   f.sample_instrumental.checked=false;dirty=true;paint();toast('Preset loaded. Check sample text before queuing.')
-  }catch{toast('Invalid preset or missing tokenizer.',true)}
+   f.samples.checked=d.samples??!!(d.sample_every||d.sample_base||d.sample_end)
+   for(const k of ['sample_caption','sample_lyrics','trigger'])if(typeof d[k]==='string')set(k,d[k])
+   f.sample_instrumental.checked=d.sample_instrumental===true||d.sample_lyrics==='[Instrumental]'
+   dirty=true;paint();toast('Settings imported. Check your local dataset and sample text.')
+  }catch{toast('Invalid preset or missing tokenizer or encoder.',true)}
   e.target.value=''
  }
  loadTracks()

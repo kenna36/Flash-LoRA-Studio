@@ -27,15 +27,34 @@ CHECK_WINDOWS = 4
 def encode_songs(run, songs):
     """The latent of every song; the encoder is loaded only if some song is not in the cache yet."""
     encoder = None
+    ms2 = run.cfg.get('dit_encoder','acespec')=='ms2'
+    luni=run.cfg.get('dit_encoder')=='luni'
+    revision=None
+    if luni:
+        sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'studio'))
+        import variants
+        revision='luni-'+variants.PINS['luni']['spec_encoder_4096.safetensors'][2]
+    if ms2:
+        sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'studio'))
+        import flash_tools
     out = []
     for i, song in enumerate(songs, 1):
         try:
-            if latents.cached(song['path']) is None and encoder is None:
+            if encoder is None and (ms2 or latents.cached(song['path'],revision) is None):
                 run.emit('stage', stage='encoder', message='Loading the audio encoder')
-                encoder = latents.load_encoder('cuda')
-            out.append(latents.song_latent(encoder, song['path']))
+                if luni:
+                    variants.load_luni()
+                    from _studio_luni.ace_spec_encoder_v2 import AceSpecEncoderV2
+                    encoder=AceSpecEncoderV2.from_pretrained(variants.location('luni'),device='cuda')
+                else:
+                    encoder = flash_tools.load('ms2','cuda') if ms2 else latents.load_encoder('cuda')
+            if ms2:
+                out.append(latents.ms2_latent(encoder,song['path'],flash_tools.PINS['ms2']['revision']))
+            else:
+                out.append(latents.song_latent(encoder, song['path'],revision))
             run.emit('tokenize', i=i, n=len(songs), name=song['name'], what='latent', seconds=round(len(out[-1]) / 25))
         except Exception as error:
+            if ms2 or luni:raise
             out.append(None)
             run.emit('skip', name=song['name'], reason=f'audio not converted to a latent: {error}')
         if run.stop_requested():
@@ -49,6 +68,13 @@ def main(folder):
     run = Run(folder)
     cfg = run.cfg
     kind = cfg['tokenizer']
+    encoder_id = f"{paths.ENCODER['repo']}@{paths.ENCODER['revision'][:12]}"
+    if cfg.get('dit_encoder')=='luni':
+        encoder_id='Luni/ACE-Music-V1-Flash-Studio@95743a8baa81'
+    if cfg.get('dit_encoder')=='ms2':
+        sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'studio'))
+        from flash_tools import PINS
+        encoder_id=PINS['ms2']['repo']+'@'+PINS['ms2']['revision'][:12]
     try:
         if not torch.cuda.is_available():
             raise RuntimeError('No NVIDIA graphics card available to PyTorch')
@@ -91,7 +117,10 @@ def main(folder):
         # The DiT is given the description the language model writes in its plan, which has no trigger word in it.
         texts = [flash_dit.condition_texts(d['song'], len(d['z']), d['song']['caption'].strip()) for d in data]
         for d, (prompt, lyric) in zip(data, flash_dit.encode_conditions(dit_dir, texts)):
-            d['prompt'], d['lyric'] = prompt[:, :PROMPT_ROWS], lyric[:, :LYRIC_ROWS]
+            if cfg.get('full_conditioning'):
+                d['prompt'], d['lyric'] = prompt, lyric
+            else:
+                d['prompt'], d['lyric'] = prompt[:, :PROMPT_ROWS], lyric[:, :LYRIC_ROWS]
         if run.stop_requested():
             run.emit('stopped', message='Stopped before training began'); return
 
@@ -155,7 +184,7 @@ def main(folder):
             name = name or jobs.lora_name(run.folder.name, f'e{int(round(epoch)):02d}', 'dit')
             from .lora import save_lora
             meta = dict(target='dit', rank=cfg['rank'], alpha=cfg['alpha'], step=step, epoch=round(epoch, 2), base='ACE-Music-V1-Flash',
-                        tokenizer=kind, window=window, encoder=f"{paths.ENCODER['repo']}@{paths.ENCODER['revision'][:12]}")
+                        tokenizer=kind, window=window, encoder=encoder_id)
             save_lora(params, run.folder / name, meta)
             if cfg.get('comfyui'):
                 comfyui.save(params, run.folder / name, meta)

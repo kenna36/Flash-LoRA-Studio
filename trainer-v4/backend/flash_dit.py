@@ -20,8 +20,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 REQUIRED = ('dit/weights.safetensors', 'dit/config.json', 'dit/tokenizer/tokenizer.json')
-INSTRUCTION = 'Generate audio semantic tokens based on the given conditions:'
-TEXT_LIMITS = dict(prompt=512, lyric=2048)          # the most the engine reads of each text, in text tokens
+from .text_format import INSTRUCTION, TEXT_LIMITS, condition_texts, _meta
 TARGETS = ('linear_attn.in_proj_qkv', 'linear_attn.in_proj_z', 'linear_attn.out_proj', 'self_attn.q_proj', 'self_attn.k_proj',
            'self_attn.v_proj', 'self_attn.o_proj', 'mlp.gate_proj', 'mlp.up_proj', 'mlp.down_proj')
 REFINER_FROM = 18                                    # the backbone layers from here on read the refiner rows
@@ -35,41 +34,6 @@ def check_model_dir(folder):
 
 
 # ---------------------------------------------------------------- the two texts the DiT reads
-def _meta(value):
-    if value is None or (isinstance(value, float) and math.isnan(value)):
-        return 'N/A'
-    text = str(value).strip()
-    return 'N/A' if text in ('', '-1', 'None', 'none', 'null', 'N/A') else text
-
-
-def condition_texts(song, frames, caption):
-    """(caption text, lyrics text) as the engine writes them for the DiT's two text towers.
-
-    The first carries the description with tempo, meter, key and length; the second the language and the lyrics.
-    A song without sung words is given the language "zxx", as in the model's own training; one with words and
-    no language given is taken as English.
-    """
-    meter = _meta(song.get('timesignature'))
-    if meter != 'N/A':
-        meter = meter.replace('time signature', '').strip() or 'N/A'
-    bpm = song.get('bpm')
-    try:
-        bpm = int(round(float(bpm))) if bpm not in (None, '') else None
-    except (TypeError, ValueError):
-        bpm = None
-    metas = (f'- bpm: {_meta(bpm)}\n- timesignature: {meter}\n- keyscale: {_meta(song.get("keyscale"))}\n'
-             f'- duration: {math.ceil(frames / 25)} seconds\n')
-    lyrics = '\n'.join(line.strip() for line in str(song.get('lyrics') or '').replace('\r\n', '\n').replace('\r', '\n').splitlines())
-    if re.sub(r'\[[^\]]*\]', ' ', lyrics).strip():
-        language = re.split(r'[\s,;]+', str(song.get('language') or '').strip())[0]
-        if language in ('', 'unknown', 'und', 'zxx', 'None', 'none', 'null', 'N/A'):
-            language = 'en'          # the engine would guess it from the words; a dataset should say it
-    else:
-        lyrics, language = lyrics.strip() or '[Instrumental]', 'zxx'
-    return (f'# Instruction\n{INSTRUCTION}\n\n# Caption\n{caption}\n\n# Metas\n{metas}<|endoftext|>\n',
-            f'# Languages\n{language}\n\n# Lyric\n{lyrics}<|endoftext|>\n')
-
-
 # ---------------------------------------------------------------- reading the checkpoint
 def map_tensors(path, mode='r', with_file=False):
     """Every tensor of a safetensors file as a view of the file on disk, nothing loaded until it is used.

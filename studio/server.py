@@ -1,4 +1,6 @@
 from pathlib import Path
+import training_text as textfit
+from typing import Literal
 import json,sys,os,re,hashlib,time,threading,subprocess,shutil,uuid,psutil
 from fastapi import FastAPI,HTTPException,UploadFile
 from fastapi.responses import FileResponse,JSONResponse
@@ -8,6 +10,7 @@ R=Path(__file__).resolve().parents[1]
 os.chdir(R)
 sys.path.insert(0,str(R/'trainer-v4'))
 from backend import captioner,paths
+import components,render_progress
 app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
 lock=threading.RLock()
 D=R/'studio/library'
@@ -70,6 +73,29 @@ def asset(file:str):
     if file=='inter.woff2':return FileResponse('studio/inter.woff2',media_type='font/woff2')
     check(file in ('app.js','style.css','icons.js','training.js'),'Invalid asset')
     return FileResponse(R/'studio'/file,media_type='text/css' if file.endswith('css') else 'text/javascript')
+class RenameSong(BaseModel):
+    id:str
+    song_title:str=Field(max_length=120)
+
+@app.post('/song-title')
+def rename_song(d:RenameSong):
+    with lock:
+        p=files().get(d.id)
+        check(p and p.name=='music.wav' and p.with_name('settings.json').is_file(),'Unknown song')
+        config=p.with_name('settings.json')
+        data=read(config)
+        data['song_title']=d.song_title.strip()
+        save(config,data)
+        return {'song_title':data['song_title']}
+
+def audio_name(p,strength=0):
+    config=p.with_name('settings.json')
+    data=read(config) if config.is_file() else {}
+    title=data.get('song_title') or data.get('label') or 'music'
+    title=re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]','_',title)[:120].strip(' .') or 'music'
+    if re.match(r'^(CON|PRN|AUX|NUL|COM\d|LPT\d)(\.|$)',title,re.I):title='_'+title
+    return title+(' - Luni' if strength=='luni' else f' - Hissyfilter {strength:.1f}' if strength else '')
+
 @app.get('/file')
 def file(id:str):
     p=files().get(id)
@@ -89,15 +115,30 @@ def create(n:str,source:str=''):
         rows=tracks(source) if source else []
         p.parent.mkdir()
         save(p,rows)
+        if source and (library(source).parent/'timeline.json').is_file():
+            shutil.copyfile(library(source).parent/'timeline.json',p.parent/'timeline.json')
 class Edit(BaseModel):
     caption:str=Field(max_length=3500)
-    lyrics:str=Field(max_length=12000)
+    lyrics:str=Field(max_length=60000)
     bpm:int|None=Field(default=None,ge=1,le=500)
     keyscale:str=''
     timesignature:str=''
     language:str=''
     vocal_description:str=Field(default='',max_length=220)
     role:str=Field(pattern='^(train|held|exclude)$')
+class TextSize(Edit):
+    duration:float=Field(default=60,gt=0)
+
+@app.post('/text-size')
+def text_size(d:TextSize):
+    try:return textfit.measure(textfit.normalized(d.model_dump()))
+    except ValueError as exc:raise HTTPException(400,str(exc)) from exc
+
+@app.get('/dataset-size')
+def dataset_size(n:str):
+    try:return [textfit.measure(textfit.normalized(row)) for row in tracks(n)]
+    except ValueError as exc:raise HTTPException(400,str(exc)) from exc
+
 @app.post('/edit')
 def edit(n:str,i:int,d:Edit):
     with lock:
@@ -143,6 +184,7 @@ def upload(n:str,files:list[UploadFile]):
 
 
 proc=None
+render_job=None
 current={}
 def external():
     for item in psutil.process_iter(['name','cmdline']):
@@ -160,16 +202,18 @@ def idle():
     check(not active(),'GPU job already active. Wait for it to finish.')
     check(shutil.disk_usage(R).free>5*2**30,'Free at least 5 GiB first')
 def start(action,n,path=''):
-    global proc,current
+    global proc,current,render_job
     with lock:
         idle()
         current=dict(action=action,name=n)
         with open('logs/studio.txt','w',encoding='utf8') as f:
             proc=subprocess.Popen([sys.executable,'-X','utf8','-u','studio/worker.py',action,n,str(path)],stdout=f,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW)
+        render_job=(Path(path),time.time(),proc,action,n) if action in ('Generating','Filtering') else None
         return current
 PRESETS={'flash-audiotok-lm':'HoppouAI LM','flash-audiotok-v1':'HoppouAI v1','wannabe-v3':'Wannabe V3'}
 SUFFIX={'flash-audiotok-lm':'LM','flash-audiotok-v1':'FlashV1','wannabe-v3':'WannabeV3'}
 class Train(BaseModel):
+    omit_oversize:bool=False
     target:str=Field(default='',pattern='^(lm|dit|both)?$')
     tokenizers:list[str]|None=None
     checkpointing:str=Field(default='full',pattern='^(full|auto)$')
@@ -186,6 +230,7 @@ class Train(BaseModel):
     add_dit:bool=False
     dit_epochs:int=Field(default=4,ge=1,le=40)
     dit_rank:int=Field(default=16,ge=1,le=64)
+    dit_encoder:str=Field(default='acespec',pattern='^(acespec|ms2|luni)$')
     dit_window:float=Field(default=12.8,ge=4,le=40)
     dit_lr:float=Field(default=.0001,gt=0,le=.01)
     dit_scale:float=Field(default=1,ge=.01,le=2)
@@ -221,9 +266,8 @@ class Train(BaseModel):
     shorten:float=Field(default=0,ge=0,le=1)
 @app.get('/training-options')
 def training_options():
-    vendor=R/'trainer-v4/vendor/SheetSage2Refined'
     return dict(tokenizers=[dict(id=k,label=v,ready=paths.tokenizer_ready(k),suffix=SUFFIX[k]) for k,v in PRESETS.items()],
-                encoder=paths.encoder_ready(),scores=(vendor/'installed.json').is_file(),
+                encoder=paths.encoder_ready(),scores=components.ready()['scores'],
                 dit=all((R/'models/dit'/f).exists() for f in ('weights.safetensors','config.json','tokenizer/tokenizer.json')),
                 lm=(R/'models/lm/config.json').is_file(),benchmark=read(R/'logs/recommendation.json') if (R/'logs/recommendation.json').is_file() else None)
 
@@ -237,8 +281,10 @@ def training_plan(d):
     check(all(paths.tokenizer_ready(k) for k in keys),'Selected tokenizer missing. Run Setup.bat.')
     check(not lm or opt['lm'],'Missing Flash LM. Run Setup.bat.')
     check(not dit or opt['dit'],'Missing Flash DiT. Run Setup.bat.')
-    check(not (dit or 'flash-audiotok-lm' in keys) or opt['encoder'],'Missing audio encoder. Run Setup.bat.')
-    check(not lm or not d.score_share or opt['scores'],'Run Optional_Scores.bat and restart Studio first.')
+    check(not dit or d.dit_encoder!='luni' or components.ready()['luni'],'Install Luni in Settings first.')
+    check(not dit or d.dit_encoder!='ms2' or components.ready()['ms2'],'Install MS2 in Settings first.')
+    check(not ((dit and d.dit_encoder=='acespec') or 'flash-audiotok-lm' in keys) or opt['encoder'],'Missing audio encoder. Run Setup.bat.')
+    check(not lm or not d.score_share or opt['scores'],'Install score extraction in Settings first.')
     check(len(d.name)<=43 and name(d.name),'Choose a unique run name up to 43 characters')
     if d.target or d.score_share or dit:d.v4=True
     if d.hq:
@@ -260,22 +306,29 @@ def training_plan(d):
         check(d.trigger.strip(),'Enter a trigger phrase')
         if d.sample_every or d.sample_base or d.sample_end:
             check(d.sample_caption.strip() and d.sample_lyrics.strip(),'Enter a sample description and lyrics or choose instrumental')
-            check(len(d.sample_caption)+len(d.sample_lyrics)<4000,'Reduce sample text to fewer than 4000 characters')
+            d.sample_caption=textfit.clean(d.sample_caption)
+            d.sample_lyrics=textfit.clean(d.sample_lyrics)
+            size=len(d.sample_caption)+len(d.sample_lyrics)
+            check(size<4000,f'Listening preview uses {size}/3999 characters. Shorten the sample only or disable previews.')
         if d.sample_use_dit:check(dit and d.dit_merge,'Combined samples need a merged DiT')
     rows=[dict(s) for s in tracks(d.dataset) if s['role']!='exclude']
     check(any(s['role']=='train' for s in rows),'Select at least one training song')
     for s in rows:
         check(s['caption'].strip() and (s['lyrics'].strip() or (not dit and d.lyrics_mode=='omit')),s['name']+' needs a caption and lyrics or Instrumental')
-        if s.get('vocal_description','').strip() and s['lyrics']!='[Instrumental]':
-            s['caption']=s['vocal_description'].strip().rstrip('. ')+'. '+s['caption']
-        check(len(s['caption'])+len(s['lyrics'])+(len(d.trigger) if lm else 0)<3960,s['name']+' has too much text for Flash')
         check(Path(s['path']).is_file(),s['name']+' is missing')
+    try:
+        timing=textfit.reviewed(library(d.dataset).parent,analysis_dir(d.dataset),tracks(d.dataset))
+        rows,notes=textfit.prepare(rows,timing,d,lm,dit)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc)) from exc
+    clip_size=sum(row['duration']*48000*8 for row in rows if 'clip_start' in row)
     required=5+len(keys)*((7 if d.dit_merge else 1) if dit else 0)+len(keys)*(4 if lm else 0)
+    required+=int((clip_size*len(keys)*(int(lm)+int(dit))+2**30-1)//2**30)
     check(shutil.disk_usage(R).free>required*2**30,f'Allow {required} GiB free for this queue')
     plans=[]
     for k in keys:
         a=d.name+('-'+SUFFIX[k] if len(keys)>1 else '')
-        common=dict(d.model_dump(),tokenizer=k,tokenizers=None,add_dit=dit,target=target,trigger=d.trigger.strip())
+        common=dict(d.model_dump(),text_notes=notes,full_conditioning=True,tokenizer=k,tokenizers=None,add_dit=dit,target=target,trigger=d.trigger.strip())
         if dit:
             config=dict(common,name=a+'-DiT',dit_only=True,rank=d.dit_rank,alpha=d.dit_alpha or d.dit_rank,lr=d.dit_lr,epochs=d.dit_epochs,checkpointing=d.dit_checkpointing,margin=d.dit_margin,refit=False,score_share=0,sample_end=False,sample_every=0,sample_base=False,trigger='')
             plans.append((config,[dict(s,language=s.get('language') or d.dit_language) for s in rows]))
@@ -288,7 +341,7 @@ def training_plan(d):
 @app.post('/train/preview')
 def preview_train(d:Train):
     plans,space=training_plan(d)
-    return dict(free_required=space,runs=[dict(name=c['name'],target='DiT' if c['dit_only'] else 'LM',rank=c['rank'],tokenizer=c['tokenizer'],tracks=len(r)) for c,r in plans])
+    return dict(free_required=space,notes=plans[0][0]['text_notes'],runs=[dict(name=c['name'],target='DiT' if c['dit_only'] else 'LM',rank=c['rank'],tokenizer=c['tokenizer'],tracks=len(r)) for c,r in plans])
 
 @app.post('/train')
 def train(d:Train):
@@ -303,12 +356,13 @@ def train(d:Train):
                 created.append(w)
                 for sub in ['configs','logs','dataset','output']:(w/sub).mkdir()
                 save(w/'configs/training.json',cfg)
-                save(w/'songs.json',rows)
+                save(w/'songs.json',textfit.materialize(rows,w/'dataset'))
                 queued.append(w.name)
             enqueue([dict(action='Training',name=a) for a in queued])
-        except Exception:
+        except Exception as error:
             for w in created:
                 if w.resolve().parent==J.resolve():shutil.rmtree(w)
+            if isinstance(error,ValueError):raise HTTPException(400,str(error)) from error
             raise
         return dict(queued=queued)
 
@@ -325,7 +379,7 @@ def benchmark(d:Train):
         w=R/'logs'/d.name
         w.mkdir()
         signature=[d.target,d.rank,d.limit,d.accum,d.dit_rank,d.dit_window]
-        save(w/'request.json',dict(gpu=gpu.get('name',''),signature=signature,items=[dict(config=c,songs=rows) for c,rows in plans]))
+        save(w/'request.json',dict(gpu=gpu.get('name',''),signature=signature,items=[dict(config=c,songs=textfit.materialize(rows,w/c['name'])) for c,rows in plans]))
         return start('Benchmark',d.name,w)
 
 
@@ -351,6 +405,18 @@ def control(n:str,action:str):
             set_hold(False)
             return answer
         else:check(False,'Invalid control')
+@app.post('/components')
+def install_component(key:str,noncommercial:bool=False):
+    with lock:
+        check(key in components.TOOLS,'Unknown component')
+        check(key!='scores' or noncommercial,'Confirm non-commercial use for SheetSage2')
+        idle()
+        q=queue_state()
+        check(not q.get('running') and not q['pending'],'Wait for the training queue to finish.')
+        check(not components.ready()[key],'Already installed')
+        check(shutil.disk_usage(R).free>(6+components.TOOLS[key])*2**30,'Free more disk space before installing.')
+        return start('Installing',key)
+
 @app.post('/caption')
 def caption(n:str,install:bool=False):
     with lock:
@@ -400,10 +466,12 @@ def status(n:str=''):
         matches=re.findall(r'(?:Vocal extraction|Separated) (\d+) %',tail(log))
         if initial and time.time()-log.stat().st_mtime>240:continue
         stem_progress.append(dict(track=info['song']['name'],device=info['device'],model=info.get('method','demucs'),percent=int(matches[-1]) if matches else 0))
-    return dict(selected=n,dit_models=[p.parent.parent.name for p in J.glob('*/merged/ready.json')],queue=queue_state(),presets=PRESETS,stem_progress=stem_progress,job=running,last=current,exit=proc.poll() if proc else None,paused=(w/'pause').exists() or (w/'dit/pause').exists(),gpu=gpu,ram=psutil.virtual_memory().percent,free=round(shutil.disk_usage(R).free/2**30,1),jobs=jobs(),config=cfg,datasets=[p.parent.name for p in D.glob('*/tracks.json')],tracks=len(read(tracksfile)) if n else 0,events=rows[-5000:],captioner=captioner.installed(),download=round(100*captioner.fetched_bytes()/captioner.total_bytes()),log=tail(R/'logs'/('analyzer.txt' if running.get('action')=='Analyzing' and proc is None else 'run.txt' if running.get('action')=='External run' or (not current and w==R) else 'studio.txt')))
+    job=render_job
+    progress=render_progress.report(job[0],job[1],job[2].poll(),job[3],job[4]) if job else None
+    return dict(render_progress=progress,components=components.ready(),selected=n,dit_models=[p.parent.parent.name for p in J.glob('*/merged/ready.json')],queue=queue_state(),presets=PRESETS,stem_progress=stem_progress,job=running,last=current,exit=proc.poll() if proc else None,paused=(w/'pause').exists() or (w/'dit/pause').exists(),gpu=gpu,ram=psutil.virtual_memory().percent,free=round(shutil.disk_usage(R).free/2**30,1),jobs=jobs(),config=cfg,datasets=[p.parent.name for p in D.glob('*/tracks.json')],tracks=len(read(tracksfile)) if n else 0,events=rows[-5000:],captioner=captioner.installed(),download=round(100*captioner.fetched_bytes()/captioner.total_bytes()),log=tail(R/'logs'/('analyzer.txt' if running.get('action')=='Analyzing' and proc is None else 'run.txt' if running.get('action')=='External run' or (not current and w==R) else 'studio.txt')))
 @app.get('/files')
 def inventory():
-    return [dict(tokenizer=PRESETS.get(read(J/k.split('/')[1]/'configs/training.json').get('tokenizer','flash-audiotok-lm'),'Other') if k.startswith('projects/') else 'HoppouAI LM',trigger=read(J/k.split('/')[1]/'configs/training.json').get('trigger','') if k.startswith('projects/') else '',id=k,size=p.stat().st_size,date=p.stat().st_mtime,settings=read(p.parent/'settings.json') if p.suffix=='.wav' and (p.parent/'settings.json').exists() else None) for k,p in files().items()]
+    return [dict(tokenizer=PRESETS.get(read(J/k.split('/')[1]/'configs/training.json').get('tokenizer','flash-audiotok-lm'),'Other') if k.startswith('projects/') else 'HoppouAI LM',trigger=read(J/k.split('/')[1]/'configs/training.json').get('trigger','') if k.startswith('projects/') else '',mp3=mp3_levels(p) if p.name=='music.wav' else [],filtered=filtered(p) if p.name=='music.wav' else [],id=k,size=p.stat().st_size,date=p.stat().st_mtime,settings=read(p.parent/'settings.json') if p.suffix=='.wav' and (p.parent/'settings.json').exists() else None) for k,p in files().items()]
 @app.get('/adapters')
 def adapters():
     out=[]
@@ -418,7 +486,44 @@ def adapters():
 def dit_file(id:str):
     check(any(x['id']==id for x in adapters()),'Unknown DiT')
     return FileResponse(R/id,filename=Path(id).name)
+FilterLevel=float|Literal['luni']
+def version_file(p,v,ext):
+    return p.with_name(('luni' if v=='luni' else f'hissy-{v}' if v else 'music')+'.'+ext)
+
+def filtered(p):
+    return [v for v in (0.5,1.0,1.5,'luni') if version_file(p,v,'wav').is_file()]
+
+def mp3_levels(p):
+    return [v for v in (0,0.5,1.0,1.5,'luni') if version_file(p,v,'mp3').is_file()]
+
+@app.get('/mp3')
+def mp3_file(id:str,strength:FilterLevel=0):
+    p=files().get(id)
+    check(p and p.name=='music.wav' and strength in mp3_levels(p),'MP3 unavailable')
+    track=version_file(p,strength,'mp3')
+    return FileResponse(track,media_type='audio/mpeg',filename=audio_name(p,strength)+'.mp3')
+
+@app.get('/filtered')
+def filtered_file(id:str,strength:FilterLevel):
+    p=files().get(id)
+    check(p and p.name=='music.wav' and strength in filtered(p),'Filtered audio unavailable')
+    return FileResponse(version_file(p,strength,'wav'))
+
+@app.post('/filter')
+def filter_song(id:str,strength:FilterLevel):
+    with lock:
+        p=files().get(id)
+        check(p and p.name=='music.wav' and strength in (0.5,1.,1.5,'luni'),'Choose a generated WAV and a supported strength.')
+        check(components.ready()['luni' if strength=='luni' else 'hissyfilter'],'Install the selected filter in Settings first.')
+        check(strength not in filtered(p),'This version is already in Library.')
+        check(not queue_state().get('running'),'Wait for queue to finish.')
+        return start('Filtering',str(strength),str(p))
+
 class Render(BaseModel):
+    song_title:str=Field(default='',max_length=120)
+    save_mp3:bool=False
+    lm_base:str=Field(default='flash',pattern='^(flash|king-balance|king-diverse)$')
+    hissyfilter:FilterLevel=0.0
     dit:str=''
     adapter:str=''
     scale:float=Field(ge=0,le=2)
@@ -439,16 +544,128 @@ class Render(BaseModel):
     keyscale:str=Field(default='',max_length=40)
     timesignature:str=Field(default='',max_length=10)
     bpm:int|None=Field(default=None,ge=1,le=300)
+    score_file:str=Field(default='',max_length=300)
+
+def _cover_scores():
+    import json as _json
+    base=R/'studio'/'library'
+    names={}
+    for t in base.glob('*/tracks.json'):
+        try:
+            for row in _json.loads(t.read_text('utf-8')):
+                names[Path(row['path']).stem]=row.get('name','')
+        except Exception:pass
+    found=[]
+    for p in sorted(base.rglob('*.abc')):
+        found.append(dict(file=p.relative_to(R).as_posix(),label=p.parent.name+' / '+(names.get(p.stem) or p.stem)))
+    return found
+
+@app.get('/cover-scores')
+def cover_scores():
+    return _cover_scores()
+
+from fastapi import Form as _Form
+_cover_job=dict(state='idle',message='',file='',name='')
+
+def _cover_worker(song,score_path):
+    import os as _os,subprocess as _sp,sys as _sys,json as _j
+    st=_cover_job
+    try:
+        env=dict(_os.environ,PYTHONUTF8='1',PYTHONIOENCODING='utf-8',HF_HUB_OFFLINE='1')
+        (R/'logs').mkdir(exist_ok=True)
+        log=open(R/'logs'/'cover-score.log','w',encoding='utf-8',errors='replace')
+        p=_sp.Popen([(str(R/'.venv'/'Scripts'/'python.exe') if (R/'.venv'/'Scripts'/'python.exe').is_file() else _sys.executable),'-u','-m','backend.scores'],cwd=str(R/'trainer-v4'),env=env,text=True,encoding='utf-8',
+                    stdin=_sp.PIPE,stdout=_sp.PIPE,stderr=log,creationflags=getattr(_sp,'CREATE_NO_WINDOW',0))
+        p.stdin.write(_j.dumps([song])+'\n')
+        p.stdin.close()
+        done=False
+        for line in p.stdout:
+            try:m=_j.loads(line)
+            except ValueError:continue
+            t=m.get('t')
+            if t=='song':st.update(message='Listening to the song...')
+            elif t=='written':
+                done=True
+                st.update(state='done',message='Score ready',file=score_path)
+            elif t=='failed':st.update(state='error',message=str(m.get('error') or 'Failed'))
+            elif t=='error':st.update(state='error',message=str(m.get('error') or 'Error'))
+        p.wait()
+        if not done and st['state']=='running':
+            st.update(state='error',message='Score extraction stopped. See logs/cover-score.log')
+    except Exception as e:
+        st.update(state='error',message=str(e)[:300])
+
+@app.post('/cover-upload')
+def cover_upload(file:UploadFile,lyrics:str=_Form('')):
+    check(components.ready()['scores'],'Install Score extraction in Settings first.')
+    try:busy=bool(active())
+    except Exception:busy=False
+    check(not busy,'Wait for the current training or generation to finish, then try again.')
+    import threading as _th
+    with lock:
+        check(_cover_job['state']!='running','A score is already being written')
+        name=Path(file.filename or '').name
+        ext=Path(name).suffix.lower()
+        check(ext in ('.wav','.flac','.mp3','.ogg'),'Choose a wav, flac, mp3 or ogg file')
+        check(shutil.disk_usage(R).free>(file.size or 0)+5*2**30,'Insufficient disk space')
+        stem=''.join(c if c.isalnum() or c in ' _-' else '_' for c in Path(name).stem).strip()[:60] or 'reference'
+        folder=R/'studio'/'library'/'Covers'
+        folder.mkdir(parents=True,exist_ok=True)
+        dest=folder/(stem+ext)
+        if dest.exists() or dest.with_suffix('.abc').exists():dest=folder/(stem+'-'+uuid.uuid4().hex[:6]+ext)
+        with dest.open('xb') as out:shutil.copyfileobj(file.file,out)
+        try:info=sf.info(dest)
+        except Exception:
+            dest.unlink(missing_ok=True)
+            check(False,'Could not read this audio file')
+        if not(10<=info.duration<=600 and info.channels<=2):
+            dest.unlink(missing_ok=True)
+            check(False,'Expected 10-600 seconds, mono or stereo')
+        song=dict(name=dest.stem,path=str(dest.resolve()),lyrics=(lyrics or '').strip()[:20000] or '[Instrumental]',bpm=None)
+        score_path=dest.with_suffix('.abc').relative_to(R).as_posix()
+        _cover_job.update(state='running',message='Starting SheetSage2 (the first load can take a minute)...',file='',name=dest.stem)
+        _th.Thread(target=_cover_worker,args=(song,score_path),daemon=True).start()
+        return dict(ok=True)
+
+@app.get('/cover-job')
+def cover_job():
+    return _cover_job
+
 @app.post('/render')
 def render(d:Render):
+    return render_parts([d])
+
+@app.post('/render-parts')
+def render_parts(entries:list[Render]):
+    check(1<=len(entries)<=12,'Queue between 1 and 12 songs at once.')
     with lock:
-        idle()
-        if d.dit:check((J/name(d.dit)/'merged/ready.json').is_file(),'Merged DiT unavailable')
-        check(not d.adapter or (d.adapter in files() and d.adapter.endswith('.safetensors')),'Unknown adapter')
-        check(len(d.lyrics)+len(d.caption)<4000,'Shorten caption or lyrics')
-        p=R/'logs'/('request-'+uuid.uuid4().hex+'.json')
-        save(p,d.model_dump())
-        return start('Generating',Path(d.adapter).stem or 'Base model',p)
+        q=queue_state()
+        items=[]
+        for d in entries:
+            check(shutil.disk_usage(R).free>5*2**30,'Free at least 5 GiB first')
+            check(d.lm_base=='flash' or components.ready().get(d.lm_base),'Install the selected King model in Settings first.')
+            check(d.lm_base=='flash' or not d.abc,'King models require ABC off.')
+            if d.dit=='@lvw':
+                check(components.ready()['lvw'],'Install LvW in Settings first.')
+                check(d.sampler=='euler' and d.steps==4,'LvW requires 4 Euler steps.')
+            elif d.dit:check((J/name(d.dit)/'merged/ready.json').is_file(),'Merged DiT unavailable')
+            check(not d.adapter or (d.adapter in files() and d.adapter.endswith('.safetensors')),'Unknown adapter')
+            check(len(d.lyrics)+len(d.caption)<4000,'Shorten caption or lyrics')
+            check(d.hissyfilter in (0,.5,1.,1.5,'luni'),'Unsupported strength')
+            check(not d.hissyfilter or components.ready()['luni' if d.hissyfilter=='luni' else 'hissyfilter'],'Install the selected filter in Settings first.')
+            check(d.caption.strip() and d.lyrics.strip(),'Enter a description and lyrics.')
+            check(not d.score_file or d.score_file in [x['file'] for x in _cover_scores()],'Unknown cover score')
+        for d in entries:
+            p=R/'logs'/('request-'+uuid.uuid4().hex+'.json')
+            save(p,d.model_dump())
+            item=dict(action='Generating',name=p.stem,request=p.name,title=d.song_title.strip() or 'Untitled song',
+                      lm=d.lm_base,adapter=Path(d.adapter).stem if d.adapter and d.scale else '',dit=d.dit,
+                      duration=d.duration,mp3=d.save_mp3,created=time.time())
+            items.append(item)
+        q['pending'].extend(items)
+        save(Q,q)
+        return dict(queued=[j['title'] for j in items],request=items[0]['request'])
+
 @app.get('/stems')
 def stems():
     result=[]
@@ -467,6 +684,7 @@ def streamstem(id:str,k:str):
 @app.post('/separate')
 def separate(n:str,i:int,device:str,method:str="roformer",overlap:int=4):
     with lock:
+        check(components.ready()['stems'],'Install stems in Settings first.')
         idle()
         music(n,i)
         check(device in ('cuda','cpu'),'Choose CPU or CUDA')
@@ -512,6 +730,19 @@ def set_hold(value):
 @app.post('/queue')
 def queue_action(hold:bool):
     set_hold(hold)
+@app.post('/queue-song')
+def queue_song(request:str,move:Literal['up','remove']):
+    with lock:
+        q=queue_state()
+        pending=q['pending']
+        i=next((i for i,j in enumerate(pending) if j['action']=='Generating' and j.get('request')==request),None)
+        check(i is not None,'This song is no longer waiting.')
+        if move=='remove':pending.pop(i)
+        else:
+            check(i>0,'Already first in the queue.')
+            pending[i-1],pending[i]=pending[i],pending[i-1]
+        save(Q,q)
+
 def dispatcher():
     while True:
         time.sleep(4)
@@ -528,7 +759,9 @@ def dispatcher():
                         elif status is None:
                             expected='final' if read(w/'configs/training.json')['refit'] and any(s['role']=='held' for s in read(w/'songs.json')) else 'train'
                             status=0 if any(e.get('completed')==expected for e in events(w)) else 'interrupted'
-                    q['history'].append(dict(item,result=status))
+                    elif status is None:
+                        status='interrupted'
+                    q['history'].append(dict(item,result=status,finished=time.time()))
                     if status=='interrupted' or status=='paused':q['hold']=True
                     if (R/'logs/studio.txt').exists():shutil.copyfile(R/'logs/studio.txt',R/'logs'/(name(item['name'])+'-last.txt'))
                     save(Q,q)
@@ -536,7 +769,7 @@ def dispatcher():
                 item=q['pending'][0]
                 path=folder(item['name']) if item['action']=='Training' else R/'logs'/item['request']
                 start(item['action'],item['name'],path)
-                q['running']=q['pending'].pop(0)
+                q['running']=dict(q['pending'].pop(0),started=time.time())
                 save(Q,q)
         except Exception as e:
             print('Queue error',repr(e),flush=True)
@@ -546,6 +779,7 @@ def analysis_dir(n):
 @app.post('/analyze')
 def analyze(n:str):
     with lock:
+        check(components.ready()['analysis'],'Install analysis in Settings first.')
         idle()
         w=analysis_dir(n)
         rows=[s for s in tracks(n) if s['role']!='exclude' and s['lyrics'].strip() not in ('','[Instrumental]')]

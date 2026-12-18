@@ -15,7 +15,7 @@ assert shutil.disk_usage(w).free>(10 if cfg.get("dit_merge",True) else 5)*2**30
 assert (w.parent==R/'projects' and cfg['dit_only'])
 job=w/'dit'
 job.mkdir(exist_ok=True)
-params=dict(model_dir=str(R/'models'),songs=rows,tokenizer=cfg['tokenizer'],rank=cfg['rank'],alpha=cfg['alpha'],lr=cfg['lr'],epochs=cfg['epochs'],save_every=1,val_every=1,seed=cfg['seed'],window=round(cfg['dit_window']*25),keep_best=True,patience=cfg.get("dit_patience",2),min_delta=.002,checkpointing=cfg.get('checkpointing','full'))
+params=dict(full_conditioning=cfg.get('full_conditioning',False),dit_encoder=cfg.get('dit_encoder','acespec'),model_dir=str(R/'models'),songs=rows,tokenizer=cfg['tokenizer'],rank=cfg['rank'],alpha=cfg['alpha'],lr=cfg['lr'],epochs=cfg['epochs'],save_every=1,val_every=1,seed=cfg['seed'],window=round(cfg['dit_window']*25),keep_best=True,patience=cfg.get("dit_patience",2),min_delta=.002,checkpointing=cfg.get('checkpointing','full'))
 (job/'config.json').write_text(json.dumps(params,indent=2),'utf8')
 orig=train.Run.emit
 def emit(self,kind,**data):
